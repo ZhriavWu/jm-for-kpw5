@@ -682,8 +682,6 @@ enum InputPurpose {
     Refresh,
     /// 阅读器里「跳转到页」（纯数字，走覆盖式小键盘）
     Page,
-    /// 按本子 ID 打开（纯数字，走覆盖式小键盘）
-    AlbumId,
 }
 
 /// 数字小键盘按「确定」之后该做什么。
@@ -698,10 +696,57 @@ enum KeypadAction {
     FullRefresh(u32),
     /// 跳到第 N 页（**1 起**）
     GotoPage(usize),
-    /// 按本子 ID 打开
-    OpenAlbum(String),
     /// 非法输入：显示一行反馈、**不关**覆盖层
     Invalid(&'static str),
+}
+
+/// 这段文字看着像一个本子 ID 吗：非空、全是数字、不超过小键盘位数。
+///
+/// 用来把「按本子 ID 打开」合并进搜索输入框 —— 纯数字直接在搜索框里
+/// 按「搜索」就打开本子，不再需要主页那个单独的小键盘入口。
+/// 上限 9 位和 `KEYPAD_MAX_DIGITS` 一致：本子 ID 最长 7 位。
+fn is_album_id(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= 9 && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 发现页分类的兜底表（旧服务端没有 `/api/info` 的 `discover_categories` 时用）。
+fn default_rank_cats() -> Vec<(String, String)> {
+    [
+        ("0", "全部"),
+        ("doujin", "同人"),
+        ("single", "单本"),
+        ("hanman", "韩漫"),
+        ("3D", "3D"),
+        ("short", "短篇"),
+        ("another", "其他"),
+    ]
+    .iter()
+    .map(|(v, l)| (v.to_string(), l.to_string()))
+    .collect()
+}
+
+/// 发现页「主题」的兜底表（旧服务端没有 `/api/info` 的 `discover_themes` 时用）。
+///
+/// ⚠️ 主题是**搜索词**不是分类：value 会拼成 `+词` 交给服务端。
+fn default_rank_themes() -> Vec<(String, String)> {
+    [
+        "全彩",
+        "無修正",
+        "巨乳",
+        "人妻",
+        "純愛",
+        "校服",
+        "催眠",
+        "NTR",
+        "調教",
+        "制服",
+        "女装",
+        "百合",
+    ]
+    .iter()
+    .map(|t| (t.to_string(), t.to_string()))
+    .collect()
 }
 
 /// 决定小键盘「确定」的行为。`value` 是当前输入框里的数字串。
@@ -732,18 +777,6 @@ fn keypad_action(purpose: InputPurpose, value: &str, page_total: usize) -> Keypa
                 Ok(n) if page_total > 0 => KeypadAction::GotoPage(n.clamp(1, page_total)),
                 Ok(_) => KeypadAction::Close, // 没有页（还没打开章节）→ 关掉
                 Err(_) => KeypadAction::Invalid("请输入页码"),
-            }
-        }
-        InputPurpose::AlbumId => {
-            if v.is_empty() {
-                return KeypadAction::Close;
-            }
-            // 本子 ID 是纯数字。小键盘只出数字，走到非数字说明有谁绕过了输入，
-            // 仍然给反馈而不是静默失败。
-            if v.bytes().all(|b| b.is_ascii_digit()) {
-                KeypadAction::OpenAlbum(v.to_string())
-            } else {
-                KeypadAction::Invalid("本子 ID 只能是数字")
             }
         }
         // 这两个走搜索屏那套输入面，不属于小键盘
@@ -926,6 +959,23 @@ struct View {
     /// 当前选中的排序下标，-1 = 没有
     sort_active: i32,
 
+    // ---- 发现页（主页）----
+    /// 分类按钮文字（和 `rank_cats` 一一对应）
+    rank_cat_labels: Vec<String>,
+    /// 当前分类下标，-1 = 没有
+    rank_cat_active: i32,
+    /// 时间窗高亮：0 = 本周，1 = 本月
+    rank_time_active: i32,
+    /// 主页那一行的整行文字：「分类：xxx」或主题模式下的「主题：xxx」。
+    /// 在 Rust 里拼好，Slint 直接显示（省得两边各拼一份）。
+    rank_filter_label: String,
+    /// 主题按钮文字（和 `rank_themes` 一一对应）
+    rank_theme_labels: Vec<String>,
+    /// 当前主题下标，-1 = 没选主题
+    rank_theme_active: i32,
+    /// 分类「更多」的二级菜单开着没有
+    rank_menu_shown: bool,
+
     // ---- 设置 ----
     /// 「地址」行右边显示的当前地址
     set_addr: String,
@@ -1074,6 +1124,26 @@ enum Cmd {
     /// 换排序方式（下标指 `sort_options`），换完重搜一次
     SetSort(usize),
 
+    // 发现页（主页）
+    /// 切时间窗："w" 本周 / "m" 本月
+    SetRankTime(String),
+    /// 切分类（下标指 `rank_cats`）。选分类 = 退出主题模式。
+    SetRankCat(usize),
+    /// 选主题（下标指 `rank_themes`；选中的再点一次 = 取消主题）。
+    SetRankTheme(usize),
+    /// 打开 / 关闭「分类·主题」二级菜单
+    OpenRankMenu,
+    CloseRankMenu,
+    /// 发现页数据回来了（后台线程）
+    DiscoverDone {
+        t: String,
+        c: String,
+        theme: String,
+        page: u32,
+        from: Screen,
+        found: Result<api::SearchResult, api::ApiError>,
+    },
+
     // 搜索 / 输入
     /// 字母键。**传字符本身**（不是下标），见 app.slint 的回调注释
     KeyChar(String),
@@ -1101,10 +1171,7 @@ enum Cmd {
     PageLeft,
     PageRight,
 
-    /// 主页「按本子 ID 打开」→ 弹数字小键盘
-    OpenById,
-
-    // 数字小键盘覆盖层（全屏刷新 / 跳页 / 本子 ID 三处共用）
+    // 数字小键盘覆盖层（全屏刷新 / 跳页 两处共用）
     /// 按下一个数字键，**传字符本身**
     KeypadDigit(String),
     KeypadBackspace,
@@ -1624,6 +1691,24 @@ struct Worker {
     /// 也应该显示「没有搜到…」而不是又冒出最近搜索 —— 那会让人以为搜索没执行。
     search_fresh: bool,
 
+    // 发现页（主页）：周/月热门 + 分类 / 主题
+    /// 时间窗 "w"=本周 / "m"=本月
+    rank_time: String,
+    /// 分类值，"0" = 全部
+    rank_cat: String,
+    /// 分类列表 (值, 显示名)。连上服务端后由 /api/info 覆盖，兜底用内置表。
+    rank_cats: Vec<(String, String)>,
+    /// 当前主题词，空 = 不按主题过滤（此时按分类）
+    rank_theme: String,
+    /// 主题列表 (值, 显示名)。同样由 /api/info 覆盖，兜底用内置表。
+    rank_themes: Vec<(String, String)>,
+    rank_page: u32,
+    rank_page_count: u32,
+    /// 发现页当前这一页的本子 id（和 rows 一一对应，点击时按它打开本子）
+    rank_ids: Vec<String>,
+    /// 最近一次发出的发现页请求身份 `(时间窗, 分类, 主题, 页码, 发起时在哪一屏)`。
+    rank_req: Option<(String, String, String, u32, Screen)>,
+
     // 当前屏的列表
     rows: Vec<RowData>,
     col_left: Vec<RowData>,
@@ -1660,6 +1745,9 @@ struct Worker {
     detail_pages: usize,
     detail_chips: Vec<TagData>,
     detail_headers: Vec<TagHeaderData>,
+
+    /// 发现页「分类更多」二级菜单开着没有
+    rank_menu_shown: bool,
 
     page: usize,
 
@@ -1834,6 +1922,15 @@ impl Worker {
             search_page_count: 1,
             search_ids: Vec::new(),
             search_fresh: true,
+            rank_time: "w".into(),
+            rank_cat: "0".into(),
+            rank_cats: default_rank_cats(),
+            rank_theme: String::new(),
+            rank_themes: default_rank_themes(),
+            rank_page: 1,
+            rank_page_count: 1,
+            rank_ids: Vec::new(),
+            rank_req: None,
             rows: Vec::new(),
             col_left: Vec::new(),
             col_right: Vec::new(),
@@ -1857,6 +1954,7 @@ impl Worker {
             detail_pages: 1,
             detail_chips: Vec::new(),
             detail_headers: Vec::new(),
+            rank_menu_shown: false,
             page: 0,
             fit_mode: render::FitMode::default(),
             reader_menu: false,
@@ -1942,6 +2040,39 @@ impl Worker {
                 .position(|(v, _)| *v == self.order)
                 .map(|i| i as i32)
                 .unwrap_or(-1),
+            rank_cat_labels: self.rank_cats.iter().map(|(_, l)| l.clone()).collect(),
+            // 主题模式下列分类不生效，就不高亮任何分类，免得用户以为「全彩 + 同人」在叠加
+            rank_cat_active: if self.rank_theme.is_empty() {
+                self.rank_cats
+                    .iter()
+                    .position(|(v, _)| *v == self.rank_cat)
+                    .map(|i| i as i32)
+                    .unwrap_or(0)
+            } else {
+                -1
+            },
+            rank_time_active: if self.rank_time == "m" { 1 } else { 0 },
+            // 主题模式下列分类不生效（服务端走关键词搜索），所以那一行显示「主题：xxx」
+            rank_filter_label: if self.rank_theme.is_empty() {
+                format!(
+                    "分类：{}",
+                    self.rank_cats
+                        .iter()
+                        .find(|(v, _)| *v == self.rank_cat)
+                        .map(|(_, l)| l.as_str())
+                        .unwrap_or("全部")
+                )
+            } else {
+                format!("主题：{}", self.rank_theme)
+            },
+            rank_theme_labels: self.rank_themes.iter().map(|(_, l)| l.clone()).collect(),
+            rank_theme_active: self
+                .rank_themes
+                .iter()
+                .position(|(v, _)| *v == self.rank_theme)
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+            rank_menu_shown: self.rank_menu_shown,
             set_addr: self.set_addr(),
             set_conn: self.set_conn(),
             refresh_label: self.refresh_label(),
@@ -2144,7 +2275,10 @@ impl Worker {
                 // 数字三兄弟现在都走覆盖层了，这里只是兜底，正常到不了
                 InputPurpose::Refresh => "输入数字：0 = 关闭，或每 N 次刷新全刷一次",
                 InputPurpose::Page => "输入页码后按「搜索」跳过去",
-                InputPurpose::AlbumId => "输入本子 ID（纯数字）后按「搜索」打开",
+                // 纯数字 = 按本子 ID 打开（合并进输入框的入口），给个即时提示
+                InputPurpose::Search if is_album_id(&self.input) => {
+                    "纯数字 = 按本子 ID 打开；否则搜关键词"
+                }
                 InputPurpose::Search => "敲字母出候选；点候选变汉字，不点就直接搜字母原文",
             };
             return (Vec::new(), -1, 44, note.to_string(), true, false, false);
@@ -2857,14 +2991,11 @@ impl Worker {
                 // 底栏能看见就说明用户想离开这一屏 —— 弹窗先收掉，
                 // 否则它会盖在新的一屏上（弹窗是 root 级的覆盖层）。
                 self.detail_shown = false;
+                self.rank_menu_shown = false;
                 match i {
                     0 => self.open_history(),
                     1 => self.open_search(),
-                    2 => {
-                        self.nav_return = self.screen;
-                        self.screen = Screen::Home;
-                        self.emit();
-                    }
+                    2 => self.open_discover(),
                     3 => self.open_favorites(),
                     4 => {
                         self.nav_return = self.screen;
@@ -2904,15 +3035,6 @@ impl Worker {
                     "全屏刷新：每几次全刷一次",
                     self.full_refresh.to_string(),
                     "0 = 关闭",
-                );
-            }
-            Cmd::OpenById => {
-                // 主页那个「按本子 ID 打开」——纯数字，弹覆盖层，留在主页
-                self.open_keypad_overlay(
-                    InputPurpose::AlbumId,
-                    "输入本子 ID",
-                    String::new(),
-                    "纯数字",
                 );
             }
 
@@ -3071,6 +3193,68 @@ impl Worker {
                         self.do_search(1);
                     }
                 }
+            }
+            Cmd::SetRankTime(t) => {
+                if self.rank_time != t {
+                    self.rank_time = t;
+                    if self.screen == Screen::Home {
+                        self.load_ranking(1);
+                    } else {
+                        self.emit();
+                    }
+                }
+            }
+            Cmd::SetRankCat(i) => {
+                // 选完分类就收起二级菜单
+                self.rank_menu_shown = false;
+                if let Some((value, _)) = self.rank_cats.get(i).cloned() {
+                    // 选分类 = 退出主题模式（分类和主题是互斥的两条路）
+                    let changed = self.rank_cat != value || !self.rank_theme.is_empty();
+                    if changed {
+                        self.rank_cat = value;
+                        self.rank_theme.clear();
+                        if self.screen == Screen::Home {
+                            self.load_ranking(1);
+                        } else {
+                            self.emit();
+                        }
+                    } else {
+                        // 选的是同一个分类：不重拉，只把菜单收起来
+                        self.emit();
+                    }
+                } else {
+                    self.emit();
+                }
+            }
+            Cmd::SetRankTheme(i) => {
+                self.rank_menu_shown = false;
+                if let Some((value, _)) = self.rank_themes.get(i).cloned() {
+                    // 再点一次已选中的主题 = 取消主题，回到分类
+                    let next = if self.rank_theme == value {
+                        String::new()
+                    } else {
+                        value
+                    };
+                    self.rank_theme = next;
+                    if self.screen == Screen::Home {
+                        self.load_ranking(1);
+                    } else {
+                        self.emit();
+                    }
+                } else {
+                    self.emit();
+                }
+            }
+            Cmd::OpenRankMenu => {
+                self.rank_menu_shown = true;
+                self.emit();
+            }
+            Cmd::CloseRankMenu => {
+                self.rank_menu_shown = false;
+                self.emit();
+            }
+            Cmd::DiscoverDone { t, c, theme, page, from, found } => {
+                self.apply_discover(t, c, theme, page, from, found)
             }
 
             Cmd::KeyChar(k) => {
@@ -3416,6 +3600,32 @@ impl Worker {
             let names: Vec<&str> = self.sort_options.iter().map(|(_, l)| l.as_str()).collect();
             log::info!("服务端支持 {} 种排序：{}", names.len(), names.join(" / "));
         }
+        // 发现页分类同理由服务端给；空表（旧服务端）就用内置兜底。
+        if !info.discover_categories.is_empty() {
+            self.rank_cats = info
+                .discover_categories
+                .iter()
+                .map(|c| (c.value.clone(), c.label.clone()))
+                .collect();
+            // 当前分类不在新表里就回到第一个，避免高亮错位
+            if !self.rank_cats.iter().any(|(v, _)| *v == self.rank_cat) {
+                self.rank_cat = self.rank_cats[0].0.clone();
+            }
+        }
+        // 主题同理；空表 = 旧服务端，保留内置兜底。
+        if !info.discover_themes.is_empty() {
+            self.rank_themes = info
+                .discover_themes
+                .iter()
+                .map(|t| (t.value.clone(), t.label.clone()))
+                .collect();
+            // 当前主题不在新表里就清空（回到分类），免得上屏时高亮错位
+            if !self.rank_theme.is_empty()
+                && !self.rank_themes.iter().any(|(v, _)| *v == self.rank_theme)
+            {
+                self.rank_theme.clear();
+            }
+        }
         log::info!(
             "已连接 {} v{}，屏幕基准 {}x{}",
             base,
@@ -3532,6 +3742,15 @@ impl Worker {
                 self.emit();
                 return;
             }
+            // 纯数字（且没有标签芯片）= 按本子 ID 直接打开。
+            // 这是把原来的「按本子 ID 打开」独立入口合并进输入框：不再单做一个
+            // 小键盘，直接在这里输入即可。带芯片时一律当搜索（芯片=标签组合）。
+            if self.search_chips.is_empty() && is_album_id(&text) {
+                log::info!("输入框是纯数字，按本子 ID 打开：{text}");
+                self.kb_shown = false;
+                self.open_album(&text);
+                return;
+            }
             self.keyword = q;
             // 按「搜索」= 收起键盘，结果区从 490px 撑到 1128px（规格 4.2）
             self.kb_shown = false;
@@ -3568,7 +3787,6 @@ impl Worker {
                     }
                 }
             }
-            InputPurpose::AlbumId => self.open_album(&text),
             InputPurpose::Server => unreachable!("上面已经处理"),
         }
     }
@@ -3679,10 +3897,6 @@ impl Worker {
             KeypadAction::GotoPage(n) => {
                 self.keypad_shown = false;
                 self.load_page(n - 1);
-            }
-            KeypadAction::OpenAlbum(id) => {
-                self.keypad_shown = false;
-                self.open_album(&id);
             }
         }
     }
@@ -3985,6 +4199,131 @@ impl Worker {
         }
     }
 
+    // ------------------------------------------------------------ 发现页（主页）
+
+    /// 打开发现页（主页）：切到 Home，加载第 1 页周/月热门。
+    /// 走后台线程（和搜索一样），先给「加载中」反馈再上屏。
+    fn open_discover(&mut self) {
+        self.nav_return = self.screen;
+        self.screen = Screen::Home;
+        self.rank_page = 1;
+        log::info!(
+            "进入发现页：time={} cat={}",
+            self.rank_time,
+            self.rank_cat
+        );
+        // 这一屏的列表要重铺，先清掉上一屏残留
+        self.rows.clear();
+        self.rows_seq += 1;
+        self.loading = true;
+        self.loading_text = "加载热门…".into();
+        self.list_sub = "正在加载热门…".into();
+        self.emit();
+        self.load_ranking(1);
+    }
+
+    /// 拉发现页第 page 页（后台线程）。
+    fn load_ranking(&mut self, page: u32) {
+        let Some(base) = self.base.clone() else {
+            self.say("还没连上服务端");
+            self.emit();
+            return;
+        };
+        let t = self.rank_time.clone();
+        let c = self.rank_cat.clone();
+        let theme = self.rank_theme.clone();
+        let from = self.screen;
+        self.rank_page = page;
+        self.rank_req = Some((t.clone(), c.clone(), theme.clone(), page, from));
+        self.loading = true;
+        self.loading_text = "加载热门…".into();
+        if page == 1 {
+            self.list_sub = "正在加载热门…".into();
+        }
+        self.emit();
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let found = api::retry(3, || api::ranking(&base, &t, &c, &theme, page)).map(|(r, _)| r);
+            let _ = tx.send(Cmd::DiscoverDone { t, c, theme, page, from, found });
+        });
+    }
+
+    /// 发现页数据回来了：身份对得上且还在发起时的那一屏才上屏。
+    fn apply_discover(
+        &mut self,
+        t: String,
+        c: String,
+        theme: String,
+        page: u32,
+        from: Screen,
+        found: Result<api::SearchResult, api::ApiError>,
+    ) {
+        // 身份对不上 / 用户已走开 → 丢弃（异步化的老规矩）
+        if self.screen != from
+            || self.rank_req.as_ref()
+                != Some(&(t.clone(), c.clone(), theme.clone(), page, from))
+        {
+            return;
+        }
+        self.rank_req = None;
+        let base = self.base.clone();
+        match found {
+            Ok(r) => {
+                self.rank_page = r.page.max(1);
+                self.rank_page_count = r.page_count.unwrap_or(self.rank_page).max(1);
+                self.rank_ids = r.items.iter().map(|it| it.id.clone()).collect();
+                self.rows = r
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| RowData {
+                        label: it.title.clone(),
+                        sub: format!("本子 ID {}", it.id),
+                        sub_label: String::new(),
+                        idx: i as i32,
+                        cover: None,
+                        star: album_star(&self.favs, &it.id),
+                    })
+                    .collect();
+                self.list_sub = if self.rows.is_empty() {
+                    "这里暂时没有内容".to_string()
+                } else {
+                    String::new()
+                };
+                self.loading = false;
+                self.rows_seq += 1;
+                self.restore_pager();
+                log::info!(
+                    "发现页上屏：t={} c={} 主题={} 第 {}/{} 页，{} 本",
+                    t,
+                    c,
+                    if theme.is_empty() { "-" } else { theme.as_str() },
+                    self.rank_page,
+                    self.rank_page_count,
+                    self.rows.len()
+                );
+                self.emit();
+
+                let covers: Vec<(usize, String)> = r
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (i, it.cover.clone()))
+                    .collect();
+                if let Some(base) = base {
+                    self.load_covers(&base, covers);
+                }
+            }
+            Err(e) => {
+                self.loading = false;
+                self.list_sub = format!("加载热门失败：{e}");
+                self.say(format!("加载热门失败：{e}"));
+                self.emit();
+            }
+        }
+    }
+
     fn rebuild_history(&mut self) {
         let total = self.history.len();
         let pages = total.div_ceil(HISTORY_PER_PAGE).max(1);
@@ -4265,6 +4604,23 @@ impl Worker {
             }
             Screen::Search => {
                 let Some(id) = self.search_ids.get(i).cloned() else {
+                    return;
+                };
+                let title = self
+                    .rows
+                    .get(i)
+                    .map(|r| r.label.clone())
+                    .unwrap_or_default();
+                let now = self.favs.toggle(favorites::Fav::album(id, title));
+                if let Some(row) = self.rows.get_mut(i) {
+                    row.star = if now { 2 } else { 1 };
+                }
+                self.save_favs();
+                self.rows_seq += 1;
+                self.emit();
+            }
+            Screen::Home => {
+                let Some(id) = self.rank_ids.get(i).cloned() else {
                     return;
                 };
                 let title = self
@@ -4621,6 +4977,13 @@ impl Worker {
                 let chapters = self.album.as_ref().map(|a| a.chapters.len()).unwrap_or(0);
                 let pages = chapters.div_ceil(CHAPTERS_PER_PAGE).max(1);
                 let (p, n, info) = pager(self.album_page, pages);
+                self.has_prev = p;
+                self.has_next = n;
+                self.list_info = info;
+            }
+            Screen::Home => {
+                let i = (self.rank_page.max(1) - 1) as usize;
+                let (p, n, info) = pager(i, self.rank_page_count as usize);
                 self.has_prev = p;
                 self.has_next = n;
                 self.list_info = info;
@@ -5292,6 +5655,12 @@ impl Worker {
                     self.do_search(p as u32);
                 }
             }
+            Screen::Home => {
+                let p = self.rank_page as i32 + delta;
+                if p >= 1 && p <= self.rank_page_count as i32 {
+                    self.load_ranking(p as u32);
+                }
+            }
             Screen::History => {
                 let p = self.history_page as i32 + delta;
                 if p >= 0 {
@@ -5335,6 +5704,11 @@ impl Worker {
                     self.open_album(&id);
                 }
             }
+            Screen::Home => {
+                if let Some(id) = self.rank_ids.get(idx).cloned() {
+                    self.open_album(&id);
+                }
+            }
             Screen::History => {
                 if let Some(id) = self.history.get(idx).map(|h| h.id.clone()) {
                     self.open_album(&id);
@@ -5359,6 +5733,12 @@ impl Worker {
         // 而不是直接退到上一个屏（那样会连着退两级，很意外）。
         if self.detail_shown {
             self.detail_shown = false;
+            self.emit();
+            return;
+        }
+        // 发现页的分类菜单同理：返回键先收菜单，不退屏
+        if self.rank_menu_shown {
+            self.rank_menu_shown = false;
             self.emit();
             return;
         }
@@ -5591,6 +5971,15 @@ fn apply_view(app: &AppWindow, v: &View) {
     // 搜索排序（服务端没报 sort_options 时是空表，界面自动不显示这一行）
     app.set_sort_labels(to_string_model(&v.sort_labels));
     app.set_sort_active(v.sort_active);
+
+    // 发现页分类 / 时间窗
+    app.set_rank_cat_labels(to_string_model(&v.rank_cat_labels));
+    app.set_rank_cat_active(v.rank_cat_active);
+    app.set_rank_time_active(v.rank_time_active);
+    app.set_rank_filter_label(v.rank_filter_label.clone().into());
+    app.set_rank_theme_labels(to_string_model(&v.rank_theme_labels));
+    app.set_rank_theme_active(v.rank_theme_active);
+    app.set_rank_menu_shown(v.rank_menu_shown);
 
     // ---- 设置 / 关于 ----
     app.set_set_addr(v.set_addr.clone().into());
@@ -7763,25 +8152,15 @@ mod keypad_tests {
         );
     }
 
-    /// 本子 ID：纯数字才打开；空直接关；非数字给反馈。
+    /// 本子 ID 识别：纯数字才当 ID。
     #[test]
-    fn 本子id校验() {
-        assert_eq!(
-            keypad_action(InputPurpose::AlbumId, "1478602", 0),
-            KeypadAction::OpenAlbum("1478602".into())
-        );
-        assert_eq!(
-            keypad_action(InputPurpose::AlbumId, "", 0),
-            KeypadAction::Close,
-            "空 ID 直接关，不报错"
-        );
-        assert!(
-            matches!(
-                keypad_action(InputPurpose::AlbumId, "12a", 0),
-                KeypadAction::Invalid(_)
-            ),
-            "含非数字要给反馈"
-        );
+    fn 本子id识别() {
+        assert!(is_album_id("1478602"));
+        assert!(is_album_id("888"));
+        assert!(is_album_id("  65539  "), "前后空格应被忽略");
+        assert!(!is_album_id(""), "空不算");
+        assert!(!is_album_id("12a"), "含非数字不算");
+        assert!(!is_album_id("1234567890"), "超过 9 位不算（不是本子 ID）");
     }
 
     /// 非法输入**不关**覆盖层，并把反馈写进 note —— 不能静默失败。
@@ -7974,6 +8353,39 @@ mod search_chip_tests {
         敲(&mut w, &["a", "+"]);
         w.key_confirm();
         assert_eq!(w.keyword, "+a");
+    }
+
+    #[test]
+    fn 纯数字按搜索是打开本子不是搜关键词() {
+        // 把「按本子 ID 打开」合并进输入框后：纯数字（无芯片）走打开本子，
+        // 不应把数字设成搜索词。测试里没连服务端，open_album 会提前返回，
+        // 所以只需断言 keyword 没被设成 "65539"。
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "65539".into();
+        w.key_confirm();
+        assert_eq!(w.keyword, "", "纯数字应走打开本子，不是搜关键词");
+    }
+
+    #[test]
+    fn 非数字按搜索还是关键词() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "naruto".into();
+        w.key_confirm();
+        assert_eq!(w.keyword, "naruto");
+    }
+
+    #[test]
+    fn 带芯片时纯数字仍按搜索() {
+        // 有芯片 = 明确的标签组合搜索，即使剩余文字是数字也当关键词，不打开本子。
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "a".into();
+        w.type_key("+"); // 生成芯片 "a"
+        w.input = "123".into();
+        w.key_confirm();
+        assert_eq!(w.keyword, "+a 123", "有芯片时按完整查询搜，不打开本子");
     }
 }
 
@@ -8392,7 +8804,6 @@ fn main() {
     wire!(on_set_toggle_normal, Cmd::SetToggleNormal);
     wire!(on_page_left, Cmd::PageLeft);
     wire!(on_page_right, Cmd::PageRight);
-    wire!(on_open_by_id, Cmd::OpenById);
 
     // 数字小键盘覆盖层
     wire!(on_keypad_backspace, Cmd::KeypadBackspace);
@@ -8501,6 +8912,26 @@ fn main() {
             let _ = tx.send(Cmd::SetSort(i as usize));
         });
     }
+    {
+        let tx = tx.clone();
+        app.on_rank_time_picked(move |i| {
+            let _ = tx.send(Cmd::SetRankTime(if i == 1 { "m".into() } else { "w".into() }));
+        });
+    }
+    {
+        let tx = tx.clone();
+        app.on_rank_cat_picked(move |i| {
+            let _ = tx.send(Cmd::SetRankCat(i.max(0) as usize));
+        });
+    }
+    {
+        let tx = tx.clone();
+        app.on_rank_theme_picked(move |i| {
+            let _ = tx.send(Cmd::SetRankTheme(i.max(0) as usize));
+        });
+    }
+    wire!(on_open_rank_menu, Cmd::OpenRankMenu);
+    wire!(on_close_rank_menu, Cmd::CloseRankMenu);
     {
         let tx = tx.clone();
         app.on_recent_picked(move |i| {

@@ -83,6 +83,44 @@ var sortOptions = []map[string]string{
 	{"value": "mv", "label": "最多观看"},
 }
 
+// 发现页（主页）的分类。value 传给 /api/discover?c=，label 是界面文字。
+// "0" = 全部（不分类）。**客户端不写死，从 /api/info 拿**（和 sort_options 同一套路）。
+// ⚠️ 实测「日」时间窗上游返回 0 条，所以只提供周/月，不提供今日。
+// 只收**实测有独立数据**的分类：美漫当前返回 0 条、Cosplay 和同人结果相同、
+// 英文等于全部，都不放进来，免得点进去一片空。
+var discoverCategories = []map[string]string{
+	{"value": "0", "label": "全部"},
+	{"value": "doujin", "label": "同人"},
+	{"value": "single", "label": "单本"},
+	{"value": "hanman", "label": "韩漫"},
+	{"value": "3D", "label": "3D"},
+	{"value": "short", "label": "短篇"},
+	{"value": "another", "label": "其他"},
+}
+
+// 发现页（主页）的「主题」入口。
+//
+// ⚠️ 主题**不是分类**：网站那一排「全彩 / 無修正 / 巨乳 …」本质是**搜索词**，
+// 点它就是拿这个词去搜。所以 `/api/discover?q=全彩` 走的是 Search（关键词 +
+// 时间窗 + 按观看），而不是 CategoriesFilter。value 就是喂给上游 `+值` 的词。
+//
+// 只收网站主推、且实测有量的词；顺序按网站那一排，客户端前几个直接铺在主页上。
+// 客户端不写死，从 /api/info 的 discover_themes 拿。
+var discoverThemes = []map[string]string{
+	{"value": "全彩", "label": "全彩"},
+	{"value": "無修正", "label": "無修正"},
+	{"value": "巨乳", "label": "巨乳"},
+	{"value": "人妻", "label": "人妻"},
+	{"value": "純愛", "label": "純愛"},
+	{"value": "校服", "label": "校服"},
+	{"value": "催眠", "label": "催眠"},
+	{"value": "NTR", "label": "NTR"},
+	{"value": "調教", "label": "調教"},
+	{"value": "制服", "label": "制服"},
+	{"value": "女装", "label": "女装"},
+	{"value": "百合", "label": "百合"},
+}
+
 type Server struct {
 	// 上游客户端**异步**构造。
 	//
@@ -128,6 +166,9 @@ type Server struct {
 	albumMu sync.Mutex
 
 	search *SearchCache
+
+	// 发现页（周/月热门 + 分类）的上游页缓存，和搜索缓存同一套类型。
+	discover *SearchCache
 
 	start time.Time
 }
@@ -176,8 +217,9 @@ func main() {
 		export:  NewExporter(*downloadDir),
 		photos:  make(map[string]*photoEntry),
 		albums:  make(map[string]*albumEntry),
-		search:  NewSearchCache(),
-		start:   time.Now(),
+		search:   NewSearchCache(),
+		discover: NewSearchCache(),
+		start:    time.Now(),
 	}
 	s.normal.Store(*normalMode)
 	if *normalMode {
@@ -264,6 +306,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/info", s.handleInfo)
 	mux.HandleFunc("/api/search", s.handleSearch)
+	mux.HandleFunc("/api/discover", s.handleDiscover)
 	mux.HandleFunc("/api/album/", s.handleAlbum)
 	mux.HandleFunc("/api/photo/", s.handlePhoto)
 	mux.HandleFunc("/api/chapter/", s.handlePhoto) // 别名，一次拿齐
@@ -308,12 +351,15 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"version":         version,
 		"base_url":        "http://" + r.Host,
 		"screen":          map[string]int{"width": screenW, "height": screenH},
-		"search_per_page": perPage,
-		"sort_options":    sortOptions,
-		"default_sort":    defaultSort,
+		"search_per_page":    perPage,
+		"sort_options":       sortOptions,
+		"default_sort":       defaultSort,
+		"discover_categories": discoverCategories,
+		"discover_themes":     discoverThemes,
 		"endpoints": []string{
 			"GET  /api/info",
 			"GET  /api/search?q=&o=&p=",
+			"GET  /api/discover?t=w|m&c=<分类>&q=<主题>&p=",
 			"GET  /api/album/<album_id>",
 			"GET  /api/photo/<photo_id>",
 			"GET  /api/chapter/<photo_id>",

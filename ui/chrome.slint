@@ -24,6 +24,8 @@ export component BtnBox inherits Rectangle {
     background: Tok.paper;
     border-width: Tok.border;
     border-color: root.usable ? Tok.ink : Tok.g9;
+    // 统一小圆角：方框不再那么硬（2026-11-29 软化）
+    border-radius: Tok.radius;
 
     Text {
         text: root.label;
@@ -344,6 +346,10 @@ export component CoverCell inherits Rectangle {
         border-width: 2px;
         border-color: Tok.g8;
         background: Tok.paper;
+        // 封面框圆角 + clip：让大块封面不再方方正正。
+        // clip 让图片也跟着圆角裁（软件渲染器支持按圆角裁剪子元素）。
+        border-radius: Tok.radius;
+        clip: true;
 
         if root.thumb.width > 0 : Image {
             x: 2px;

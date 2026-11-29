@@ -26,6 +26,15 @@ export global Tok {
     /// 主边框：卡片、按钮、面板、输入框
     out property <length> border: 3px;
 
+    // ---- 圆角（2026-11-29 软化界面）----
+    // e-ink 上没有渐变/阴影，柔化只能靠「圆角 + 线粗细分级」。
+    // 统一小圆角让方框不再那么硬；粗线只留给输入框和主按钮，
+    // 键盘键/排序/封面用 2px 细线，形成主次。
+    /// 按钮、键盘键、排序按钮、封面框的统一圆角
+    out property <length> radius: 12px;
+    /// 更高的控件（输入框 112px 高）用大一点的圆角
+    out property <length> radius-lg: 16px;
+
     // ---- 面板尺寸（规格 8）----
     // 写死而不是用 parent.width：**Slint 里组件根上访问不到 `parent`**
     // （编译报 Cannot access id 'parent'），而面板本来就是固定的 1236×1648，

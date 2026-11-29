@@ -110,8 +110,11 @@ component Key inherits Rectangle {
     width: root.kw;
     height: 100px;
     background: root.solid ? Tok.ink : Tok.paper;
-    border-width: Tok.border;
+    // 键盘键用 2px 细线 + 圆角：3px 方框一整面墙太闷，细线让键盘「退后」一层，
+    // 视觉重心留给输入框和黑底的「搜索」键（粗细分级，2026-11-29 软化）。
+    border-width: Tok.hairline;
     border-color: Tok.ink;
+    border-radius: Tok.radius;
 
     Text {
         text: root.label;
@@ -604,6 +607,22 @@ export component AppWindow inherits Window {
     in property <string> list-right: "";
     in property <string> list-sub: "";
 
+    // ---- 发现页（主页）----
+    /// 分类按钮文字（和 rust 的 rank_cats 一一对应）
+    in property <[string]> rank-cat-labels: [];
+    /// 当前分类下标，-1 = 没有
+    in property <int> rank-cat-active: -1;
+    /// 时间窗高亮：0 = 本周，1 = 本月
+    in property <int> rank-time-active: 0;
+    /// 主页那一行的整行文字（「分类：xxx」或「主题：xxx」，Rust 拼好）
+    in property <string> rank-filter-label: "分类：全部";
+    /// 主题按钮文字（和 rust 的 rank_themes 一一对应）
+    in property <[string]> rank-theme-labels: [];
+    /// 当前主题下标，-1 = 没选主题
+    in property <int> rank-theme-active: -1;
+    /// 分类「更多」二级菜单开着没有
+    in property <bool> rank-menu-shown: false;
+
     // ---- 搜索页（v5：输入框内容 = 最终搜索词）----
     /// 输入框里的内容。**未选候选时就是拼音原文**，所以打英文时它显示英文
     in property <string> input-text: "";
@@ -679,8 +698,9 @@ export component AppWindow inherits Window {
     // 所以这一层是**盖在当前屏上**的（规则 ⑨「覆盖优于重排」），
     // 底下的界面一个像素都不动，关掉就回到原样，不产生任何跳屏。
     //
-    // 一处实现伺候三个用途：全屏刷新间隔 / 跳转到页 / 按本子 ID 打开。
-    // 三个都是纯数字输入，键盘布局完全一样 —— 没必要做三份。
+    // 一处实现伺候两个用途：全屏刷新间隔 / 跳转到页。
+    // 都是纯数字输入，键盘布局完全一样 —— 没必要做两份。
+    // （「按本子 ID 打开」已合并进搜索输入框，不再走这里。）
     in property <bool> keypad-shown: false;
     /// 标题，说明这一下在输什么（如「全屏刷新：每几次全刷一次」）
     in property <string> keypad-title: "";
@@ -775,6 +795,17 @@ export component AppWindow inherits Window {
     /// 列表行右侧星标被点（收藏/取消收藏）
     callback star-hit(int);
 
+    // 发现页（主页）
+    /// 点本周/本月切换，0 = 本周，1 = 本月
+    callback rank-time-picked(int);
+    /// 点分类芯片（下标指 rank-cat-labels）
+    callback rank-cat-picked(int);
+    /// 点主题芯片（下标指 rank-theme-labels；选中的再点一次 = 取消）
+    callback rank-theme-picked(int);
+    /// 打开 / 关闭「分类更多」二级菜单
+    callback open-rank-menu();
+    callback close-rank-menu();
+
     // 搜索
     /// 字母键。**传字符本身而不是下标** —— 上一版用下标（KeyChar(i) + 两边各一份
     /// KEYS 表），表一旦不同步就是「按 A 出 B」，而且不报错。传字符没这个隐患。
@@ -822,9 +853,8 @@ export component AppWindow inherits Window {
     callback keypad-cancel();
     callback keypad-ok();
 
-    /// 主页的「按本子 ID 打开」——留着这个入口是为了「另加不删减」，
-    /// 底栏五项里没有它的位置，主页放一个次级按钮最省事。
-    callback open-by-id();
+    // 「按本子 ID 打开」已合并进搜索输入框（纯数字 → 打开本子），
+    // 不再单独提供按钮/回调。
 
     // 阅读器
     callback reader-menu-toggle();
@@ -1000,6 +1030,8 @@ export component AppWindow inherits Window {
             background: Tok.paper;
             border-width: Tok.border;
             border-color: Tok.ink;
+            // 输入框用较大的圆角，是这一屏的「主角」；保留 3px 粗线体现主次
+            border-radius: Tok.radius-lg;
             // 芯片多 / 文字长时不允许溢出黑框（Slint 默认不裁剪）
             clip: true;
 
@@ -1174,8 +1206,10 @@ export component AppWindow inherits Window {
                     x: i * ((parent.width - 260px) / root.sort-labels.length);
                     y: 10px;
                     background: i == root.sort-active ? Tok.ink : Tok.paper;
-                    border-width: Tok.border;
+                    // 排序是次级控件：2px 细线 + 圆角，和键盘一致
+                    border-width: Tok.hairline;
                     border-color: Tok.ink;
+                    border-radius: Tok.radius;
 
                     Text {
                         text: s;
@@ -1786,151 +1820,154 @@ export component AppWindow inherits Window {
         height: Tok.screen-h;
         background: Tok.paper;
 
-        // 内容垂直居中，左右 padding 100。
-        //
-        // 居中不是用「自适应」算的，是**先把内容总高算出来再定起点** ——
-        // 内容一共 826px（Logo 300 + 52 + 名字 178 + 26 + 作者 44 + 56 + 按钮 170），
-        // 可用区是 1648 − 108（底栏）− 60（底部留白）= 1480，
-        // 所以起点 = (1480 − 826) / 2 = 327。往下每一块按 margin 累加。
-        //
-        // 这么算是因为 Slint 没有「垂直居中一组元素」的写法，
-        // 而规格给的又全是绝对像素 —— 干脆算成绝对坐标，和规格一一对应。
-        Rectangle {
-            x: 100px;
+        // ============================================================
+        // 主页 = 发现页（2026-11-29）：以「本周/本月热门」为主体。
+        // 顶栏：发现 / 快速入门 / 周月切换；下面一行只放「分类：xxx　更多」——
+        // 详细分类收进二级菜单（点「更多」弹出），不在主屏摊一大排。
+        // 数据来自服务端 /api/discover（按观看排序 + 时间窗 + 分类）。
+        // ============================================================
+
+        // ---- 标题栏（0..176）----
+        Text {
+            x: 40px;
             y: 0;
-            width: Tok.screen-w - 200px;
-            height: 1480px;
-            background: transparent;
+            width: 250px;
+            height: 176px;
+            text: "发现";
+            color: Tok.ink;
+            font-size: 56px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
 
-            // Logo 框 300×300，内含 190px 的书
-            Rectangle {
-                x: (parent.width - 300px) / 2;
-                y: 327px;
-                width: 300px;
-                height: 300px;
-                border-width: Tok.border;
-                border-color: Tok.ink;
-                background: Tok.paper;
+        BtnBox {
+            x: 300px;
+            y: (176px - self.height) / 2;
+            width: 200px;
+            height: 88px;
+            label: "快速入门";
+            clicked => { root.guide-prev(); }
+        }
 
-                IcoBook {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    icon-size: 190px;
-                    stroke-w: 6px;
-                    tint: Tok.ink;
-                }
-            }
-
-            Text {
-                x: 0;
-                y: 679px;
-                width: parent.width;
-                height: 178px;
-                text: "JMcomic\nfor kindle";
-                color: Tok.ink;
-                font-size: 74px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+        // 周 / 月切换（0 = 本周，1 = 本月）
+        for t[i] in 2 : Rectangle {
+            x: 520px + i * 220px;
+            y: (176px - self.height) / 2;
+            width: 200px;
+            height: 88px;
+            background: i == root.rank-time-active ? Tok.ink : Tok.paper;
+            border-width: Tok.border;
+            border-color: Tok.ink;
+            border-radius: Tok.radius;
 
             Text {
-                x: 0;
-                y: 883px;
                 width: parent.width;
-                height: 44px;
-                text: root.author-label;
-                color: Tok.g5;
+                height: parent.height;
+                text: i == 0 ? "本周" : "本月";
+                color: i == root.rank-time-active ? Tok.paper : Tok.ink;
                 font-size: 32px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
-                overflow: elide;
             }
-
-            // 「快速入门」——整屏最大的一块黑，位置固定（规格 5：主要动作每屏至多一个）
-            Rectangle {
-                x: 0;
-                y: 983px;
-                width: parent.width;
-                height: 170px;
-                background: Tok.ink;
-
-                Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "快速入门";
-                    color: Tok.paper;
-                    font-size: 52px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
-                    clicked => { root.guide-prev(); }
-                }
-            }
-
-            // 「按本子 ID 打开」——次级动作，**空心**（只有描边，不反白）。
-            //
-            // 留着它是因为用户的要求是「另加不删减」：这个入口原来在首页，
-            // 新设计的底栏五项里没有它的位置，但功能不该因此消失。
-            // 用空心而非反白，是为了不跟「快速入门」抢主要动作的位置
-            // （规格 5：每屏至多一个主要动作）。
-            Rectangle {
-                x: 0;
-                y: 1183px;
-                width: parent.width;
-                height: 130px;
-                background: Tok.paper;
-                border-width: Tok.border;
-                border-color: Tok.ink;
-
-                Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "按本子 ID 打开";
-                    color: Tok.ink;
-                    font-size: 40px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
-                    clicked => { root.open-by-id(); }
-                }
+            TouchArea {
+                clicked => { root.rank-time-picked(i); }
             }
         }
 
-        // ---- 退出程序：**整个页面右上角** ----
-        //
-        // ⚠️ 之前漏了整个退出入口：回调 `quit-requested` 在 AppWindow 里声明了、
-        //    Rust 也接好了（`Cmd::Quit` → `process::exit(0)`），
-        //    但**界面上没有任何地方调它** —— 用户进了应用就出不去，
-        //    只能长按电源键强制重启。规格第 10 节的「未决项 #7」问的就是这个。
-        //
-        // 为什么放「整个页面的右上角」，而不是贴在某个按钮上：
-        //   ① 这是全站**唯一**一个会终止进程的动作，误触代价最大
-        //      （要重新走一遍 KUAL 启动，还要等十几秒的墨水屏刷新）。
-        //      角落是手指最不容易顺手碰到的地方。
-        //   ② 它是一个**全局动作**，不属于主页内容。挂在「快速入门」上会被读成
-        //      「退出这个按钮 / 退出引导」，语义是错的。
-        //   ③ 角落位置和内容区不打架 —— 内容区左右各留 100px 页边距，
-        //      图标落在页边距里，以后主页加东西也不会挤到它。
-        //
-        // 用电源符号（`IcoPower`，设计稿 icon-exit.html 的「丙」）而不是
-        // 「门 + 箭头」：应用里已经有「退出阅读 → 返回书架」了，
-        // 两者都用箭头形会看错；电源符号明确是「关掉程序」。
-        //
-        // 外层框 110×110 是有意为之（规格 6：可点区 ≥100px）——
-        // 66px 的图标裸着点太小。3px 描边和「按本子 ID 打开」保持同一套语言。
+        // ---- 分类一行（176..272）：当前分类 + 「更多」----
+        // 整行是一个按钮：点它弹出二级菜单选详细分类。
+        Rectangle {
+            x: 30px;
+            y: 186px;
+            width: Tok.screen-w - 60px;
+            height: 76px;
+            background: Tok.paper;
+            border-width: Tok.border;
+            border-color: Tok.ink;
+            border-radius: Tok.radius;
+
+            Text {
+                x: 28px;
+                y: 0;
+                width: parent.width - 200px;
+                height: parent.height;
+                text: root.rank-filter-label;
+                color: Tok.ink;
+                font-size: 32px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                width: 140px;
+                height: parent.height;
+                x: parent.width - 28px - self.width;
+                text: "更多";
+                color: Tok.g5;
+                font-size: 30px;
+                horizontal-alignment: TextHorizontalAlignment.right;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => { root.open-rank-menu(); }
+            }
+        }
+
+        // ---- 封面网格（272..1400，2 行 × 3 列）----
+        Rectangle {
+            y: 272px;
+            width: Tok.screen-w;
+            height: 1128px;
+            background: Tok.paper;
+            clip: true;
+
+            if root.rows.length == 0 : Text {
+                x: 60px;
+                width: Tok.screen-w - 120px;
+                height: parent.height;
+                text: root.list-sub;
+                color: Tok.g5;
+                font-size: 30px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: TextWrap.word-wrap;
+            }
+
+            for r[i] in root.rows : CoverCell {
+                x: 30px + Math.mod(i, 3) * 400px;
+                y: Math.floor(i / 3) * 564px;
+                width: 376px;
+                height: 564px;
+                label: r.label;
+                meta: r.sub;
+                thumb: r.cover;
+                cover-w: r.cover-w;
+                cover-h: r.cover-h;
+                star: r.star;
+                activated => { root.row-activated(r.idx); }
+                star-hit => { root.star-hit(r.idx); }
+            }
+        }
+
+        // ---- 翻页条（1400..1540）----
+        PagerBar {
+            y: 1648px - 108px - 140px;
+            info: root.list-info;
+            has-prev: root.has-prev;
+            has-next: root.has-next;
+            prev => { root.list-prev(); }
+            next => { root.list-next(); }
+        }
+
+        // ---- 退出程序（右上角）----
         Rectangle {
             x: Tok.screen-w - 36px - 110px;
-            y: 28px;
+            y: 33px;
             width: 110px;
             height: 110px;
             background: Tok.paper;
             border-width: Tok.border;
             border-color: Tok.ink;
+            border-radius: Tok.radius;
 
             IcoPower {
                 x: (parent.width - self.width) / 2;
@@ -1939,7 +1976,6 @@ export component AppWindow inherits Window {
                 stroke-w: 7px;
                 tint: Tok.ink;
             }
-
             TouchArea {
                 clicked => { root.quit-requested(); }
             }
@@ -1949,6 +1985,165 @@ export component AppWindow inherits Window {
             y: 1648px - 108px;
             active: root.nav-active;
             picked(i) => { root.nav-picked(i); }
+        }
+    }
+
+    // ---- 「分类 · 主题」二级菜单（覆盖层，点主页「更多」打开）----
+    // 墨水屏没有 alpha，做成不透明圆角窗口（和「全部标签」弹窗同一套做法）。
+    //
+    // 上半是**主题**（全彩/無修正/巨乳…）：主题是搜索词不是分类，
+    // 点它 = 用 `+主题` 在本周/本月范围里按观看数检索；再点一次取消。
+    // 下半是**分类**：选分类自动退出主题模式（两条路互斥）。
+    // 点「关闭」或空白处 → 只关闭。
+    if root.rank-menu-shown : Rectangle {
+        x: 0;
+        y: 0;
+        width: Tok.screen-w;
+        height: Tok.screen-h;
+        background: Tok.paper;
+
+        // 吸收面板外的点击，避免穿透到下面的网格
+        TouchArea {
+            clicked => { root.close-rank-menu(); }
+        }
+
+        Rectangle {
+            x: 78px;
+            y: 170px;
+            width: 1080px;
+            height: 1170px;
+            background: Tok.paper;
+            border-width: Tok.border;
+            border-color: Tok.ink;
+            border-radius: 24px;
+
+            Text {
+                x: 40px;
+                y: 0;
+                width: 600px;
+                height: 96px;
+                text: "分类 · 主题";
+                color: Tok.ink;
+                font-size: 44px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            // 关闭按钮
+            Rectangle {
+                width: 200px;
+                height: 76px;
+                x: parent.width - 40px - self.width;
+                y: (96px - self.height) / 2;
+                background: Tok.paper;
+                border-width: Tok.border;
+                border-color: Tok.ink;
+                border-radius: 12px;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "关闭";
+                    color: Tok.ink;
+                    font-size: 32px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => { root.close-rank-menu(); }
+                }
+            }
+
+            Rectangle {
+                x: 0;
+                y: 96px - Tok.hairline;
+                width: parent.width;
+                height: Tok.hairline;
+                background: Tok.g8;
+            }
+
+            // ---- 主题 ----
+            Text {
+                x: 40px;
+                y: 104px;
+                width: 400px;
+                height: 52px;
+                text: "主题（关键词）";
+                color: Tok.g5;
+                font-size: 30px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            for t[i] in root.rank-theme-labels : Rectangle {
+                x: 40px + Math.mod(i, 3) * 340px;
+                y: 162px + Math.floor(i / 3) * 116px;
+                width: 320px;
+                height: 100px;
+                background: i == root.rank-theme-active ? Tok.ink : Tok.paper;
+                border-width: Tok.hairline;
+                border-color: Tok.ink;
+                border-radius: Tok.radius;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: t;
+                    color: i == root.rank-theme-active ? Tok.paper : Tok.ink;
+                    font-size: 34px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    clicked => { root.rank-theme-picked(i); }
+                }
+            }
+
+            Rectangle {
+                x: 0;
+                y: 640px - Tok.hairline;
+                width: parent.width;
+                height: Tok.hairline;
+                background: Tok.g8;
+            }
+
+            // ---- 分类 ----
+            Text {
+                x: 40px;
+                y: 652px;
+                width: 400px;
+                height: 52px;
+                text: "分类";
+                color: Tok.g5;
+                font-size: 30px;
+                vertical-alignment: center;
+            }
+
+            for c[i] in root.rank-cat-labels : Rectangle {
+                x: 40px + Math.mod(i, 3) * 340px;
+                y: 710px + Math.floor(i / 3) * 116px;
+                width: 320px;
+                height: 100px;
+                background: i == root.rank-cat-active ? Tok.ink : Tok.paper;
+                border-width: Tok.hairline;
+                border-color: Tok.ink;
+                border-radius: Tok.radius;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: c;
+                    color: i == root.rank-cat-active ? Tok.paper : Tok.ink;
+                    font-size: 34px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    clicked => { root.rank-cat-picked(i); }
+                }
+            }
         }
     }
 
@@ -3568,8 +3763,9 @@ export component AppWindow inherits Window {
     // ================================================================
     // 数字小键盘覆盖层（规格 4.6）
     //
-    // **盖在当前屏上**，不跳屏、不重排（规则 ⑨）。一处实现伺候三个用途：
-    // 全屏刷新间隔 / 跳转到页 / 按本子 ID 打开 —— 都是纯数字输入。
+    // **盖在当前屏上**，不跳屏、不重排（规则 ⑨）。一处实现伺候两个用途：
+    // 全屏刷新间隔 / 跳转到页 —— 都是纯数字输入。
+    // （「按本子 ID 打开」已合并进搜索输入框，不再走这里。）
     //
     // 面板贴底 920px，上方留 728px 露出原来那一屏 ——
     // 用户能看见自己在哪个设置行上操作，不会「跳到一个陌生的界面」。

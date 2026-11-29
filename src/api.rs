@@ -147,6 +147,15 @@ pub struct Info {
     /// 界面上就不显示排序按钮（而不是报错连不上）。
     #[serde(default)]
     pub sort_options: Vec<SortOption>,
+    /// 发现页（主页）的分类：值 + 中文名。同样由服务端给，客户端不写死。
+    /// 旧服务端没有这个字段 → 空表，客户端用内置兜底列表。
+    #[serde(default)]
+    pub discover_categories: Vec<SortOption>,
+    /// 发现页的「主题」关键词（全彩 / 無修正 / 巨乳…）。
+    /// ⚠️ 主题**不是分类**，是搜索词；`value` 原样喂给 `/api/discover?q=`。
+    /// 旧服务端没有这个字段 → 空表，客户端用内置兜底列表。
+    #[serde(default)]
+    pub discover_themes: Vec<SortOption>,
 }
 
 /// `/api/info` 里的一项排序方式。
@@ -172,6 +181,9 @@ pub struct ScreenSize {
 /// 实测踩过：`invalid type: null, expected u32`。
 #[derive(Deserialize)]
 pub struct SearchResult {
+    /// 搜索词。`/api/discover` 不返回它 —— 加 `serde(default)` 让发现页
+    /// 也能复用这个结构（缺字段时是空串，不报错）。
+    #[serde(default)]
     pub keyword: String,
     pub page: u32,
     #[serde(default)]
@@ -576,6 +588,31 @@ pub fn search(base: &str, keyword: &str, order: &str, page: u32) -> Result<Searc
         ),
         SLOW_TIMEOUT,
     )
+}
+
+/// 发现页（主页）：周/月热门，可按分类筛选、或按主题词过滤。返回和搜索同形的结果。
+///
+/// `theme` 非空时服务端改走关键词搜索（`+主题` + 时间窗 + 按观看），忽略 `c`。
+///
+/// ⚠️ 名字不能叫 `discover` —— 那个已经被 UDP 广播发现服务端占用了。
+pub fn ranking(
+    base: &str,
+    t: &str,
+    c: &str,
+    theme: &str,
+    page: u32,
+) -> Result<SearchResult, ApiError> {
+    let mut url = format!(
+        "/api/discover?t={}&c={}&p={}",
+        urlencode(t),
+        urlencode(c),
+        page
+    );
+    if !theme.is_empty() {
+        url.push_str("&q=");
+        url.push_str(&urlencode(theme));
+    }
+    get_json(base, &url, SLOW_TIMEOUT)
 }
 
 pub fn album(base: &str, album_id: &str) -> Result<Album, ApiError> {

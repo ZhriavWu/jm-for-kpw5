@@ -72,6 +72,63 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ---------------------------------------------------------------- 发现（主页）
+
+// handleDiscover：周/月热门，可按分类筛选（`c`）或按主题词过滤（`q`），按观看数排序。
+// 和 /api/search 返回同形（客户端共用一套网格渲染）。
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	// 时间窗：w = 本周（默认），m = 本月。日排行上游返回 0 条，不支持。
+	timeRange := "w"
+	if strings.TrimSpace(q.Get("t")) == "m" {
+		timeRange = "m"
+	}
+	category := strings.TrimSpace(q.Get("c"))
+	if category == "" {
+		category = "0"
+	}
+	// 主题词（可选）。非空时走关键词搜索，忽略 c。
+	theme := strings.TrimSpace(q.Get("q"))
+	page, err := strconv.Atoi(q.Get("p"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+
+	items, page, pages, total, err := s.discoverSlice(timeRange, category, theme, page)
+	if err != nil {
+		apiError(w, 502, "取热门失败："+err.Error())
+		return
+	}
+
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, map[string]any{
+			"id":    it.ID,
+			"title": it.Name,
+			"cover": "/cover/" + it.ID,
+		})
+	}
+	var pageCount any // 上游没给总数时是 null，客户端据此不显示「下一页」
+	if pages > 0 {
+		pageCount = pages
+	}
+	var totalVal any
+	if total > 0 {
+		totalVal = total
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":         true,
+		"keyword":    "", // 保持和 /api/search 同形，客户端共用解析
+		"t":          timeRange,
+		"c":          category,
+		"q":          theme,
+		"page":       page,
+		"page_count": pageCount,
+		"total":      totalVal,
+		"items":      out,
+	})
+}
+
 // ---------------------------------------------------------------- 本子
 
 type chapterInfo struct {
