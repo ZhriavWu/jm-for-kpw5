@@ -847,6 +847,25 @@ struct TagHeaderData {
     y: i32,
 }
 
+/// 搜索输入框里的一枚「双态标签芯片」（worker 侧状态）。
+///
+/// 输入 `值+` 生成**包含**芯片（`exclude=false`），`值-` 生成**排除**芯片
+/// （`exclude=true`）。芯片只存值本身，`+`/`-` 是生成触发符、不进入值；
+/// 提交搜索时再翻回 `+值` / `-值` 语法（见 [`build_search_query`]）。
+#[derive(Clone, PartialEq, Debug)]
+struct ChipTerm {
+    value: String,
+    exclude: bool,
+}
+
+/// 推给 UI 的一枚芯片（带排好的像素宽）。
+#[derive(Clone, Debug)]
+struct ChipView {
+    label: String,
+    exclude: bool,
+    w: i32,
+}
+
 /// 推给 UI 的一整屏状态。
 struct View {
     screen: Screen,
@@ -868,6 +887,8 @@ struct View {
     /// 输入框里的内容：**已确定的汉字 + 还没确定的拼音原文拼在一起**
     /// （见 `Worker::input_text`）。这就是按搜索时会搜到的东西。
     input_text: String,
+    /// 搜索输入框里的标签芯片（含排版宽度）。空 = 没有芯片。
+    search_chips: Vec<ChipView>,
     /// 键盘竖起没有。键盘是覆盖在结果区上的，不挤压它
     kb_shown: bool,
     /// 搜索结果的行高：把结果区那 1128px 均分给当前页的结果条数。
@@ -1032,6 +1053,8 @@ enum Cmd {
     StarHit(i32),
     /// 点标签 → 按标签搜
     TagActivated(usize),
+    /// 点搜索输入框里第 i 枚芯片右侧的 × → 删掉该条件
+    SearchChipRemove(usize),
     /// 点详情页最后一行末尾的「详情」→ 打开「全部标签」弹窗
     OpenDetailTags,
     /// 关掉「全部标签」弹窗
@@ -1510,6 +1533,8 @@ struct Worker {
 
     // 输入页（v5 合并进搜索屏）
     input: String,
+    /// 搜索输入框里的标签芯片（`值+` / `值-` 生成）。只在搜索用途下使用。
+    search_chips: Vec<ChipTerm>,
     input_purpose: InputPurpose,
     /// 已经上屏的候选段：(汉字词, 产生它的拼音原文)。
     ///
@@ -1770,6 +1795,7 @@ impl Worker {
             loading: false,
             loading_text: "载入中…".into(),
             input: String::new(),
+            search_chips: Vec::new(),
             input_purpose: InputPurpose::Search,
             committed: Vec::new(),
             kb_shown: true,
@@ -1891,6 +1917,7 @@ impl Worker {
             has_next: self.has_next,
             list_sub: self.list_sub.clone(),
             input_text: self.input_text(),
+            search_chips: self.chip_views(),
             recent: self.recent.items().to_vec(),
             show_recent: self.screen == Screen::Search
                 && self.search_fresh
@@ -2038,6 +2065,53 @@ impl Worker {
         s
     }
 
+    /// 芯片 → 给 UI 的模型（算好每枚的像素宽）。
+    fn chip_views(&self) -> Vec<ChipView> {
+        self.search_chips
+            .iter()
+            .map(|c| ChipView {
+                label: c.value.clone(),
+                exclude: c.exclude,
+                w: chip_pill_w(&c.value),
+            })
+            .collect()
+    }
+
+    /// 加一枚芯片：同值最多一枚，已存在就**原地切换**包含/排除（不新增第二枚）。
+    fn push_chip(&mut self, value: String, exclude: bool) {
+        if let Some(c) = self.search_chips.iter_mut().find(|c| c.value == value) {
+            c.exclude = exclude;
+        } else {
+            self.search_chips.push(ChipTerm { value, exclude });
+        }
+    }
+
+    /// 拆掉第 i 枚芯片，把它的值**原样还回输入框**（不是删掉）。
+    ///
+    /// 为什么不直接删：墨水屏上打字很辛苦，用户敲出来的几个字不该因为点一下
+    /// `×` 就没了 —— 万一是打错字、万一是想打 `-` 却按了 `+`，都该还能改。
+    ///
+    /// 所以 `×` 的语义是「撤销芯片化」，不是「删除条件」：芯片变回文字，
+    /// 用户接着编辑（改字、重新按 `+`/`-`）。值放回输入框**开头**——
+    /// 芯片本来排在文字前面，这样还原了当初「先打这个值、再打后面的字」的顺序。
+    fn dissolve_chip(&mut self, i: usize) {
+        if i >= self.search_chips.len() {
+            return;
+        }
+        let c = self.search_chips.remove(i);
+        self.input = format!("{}{}", c.value, self.input);
+        log::info!(
+            "拆掉芯片「{}」，值还回输入框；剩 {} 枚芯片",
+            c.value,
+            self.search_chips.len()
+        );
+    }
+
+    /// 按「确定 / 搜索」时真正要提交的查询串：芯片 `+a -b` + 剩余输入文字。
+    fn search_query_text(&self) -> String {
+        build_search_query(&self.search_chips, &self.input)
+    }
+
     /// 键盘三行当前该显示什么。字母页 / 符号页。
     fn kb_rows(&self) -> [Vec<String>; 3] {
         let src = if self.kb_symbols { &KB_SYMBOLS } else { &KB_LETTERS };
@@ -2136,6 +2210,24 @@ impl Worker {
         let lower = key.to_ascii_lowercase();
         let is_letter = lower.len() == 1 && lower.as_bytes()[0].is_ascii_lowercase();
 
+        // 搜索用途里 `+` / `-` 是「把当前输入变成一枚芯片」的触发符：
+        // 值+ → 白底包含芯片，值- → 黑底排除芯片；符号本身不进值、输入框清空。
+        // 同一值已存在则**原地切换**包含/排除，不新增第二枚（见 push_chip）。
+        if self.input_purpose == InputPurpose::Search && (key == "+" || key == "-") {
+            self.raw_commit_text(); // 先把没落定的拼音原样落进 input
+            let value = self.input.trim().to_string();
+            if value.is_empty() {
+                // 空值 / 只有符号：不生成芯片，按字面插入（不吞用户输入）
+                self.input.push_str(key);
+            } else {
+                self.push_chip(value, key == "-");
+                self.input.clear();
+                self.committed.clear();
+                log::info!("生成标签芯片，当前 {} 枚", self.search_chips.len());
+            }
+            return;
+        }
+
         // 只有搜索走拼音。填地址 / 填数字时打字母就是字母 ——
         // v5 没有「中/英」模式键了，这个判断改由「这次输入是干什么的」决定。
         if self.input_purpose == InputPurpose::Search && is_letter {
@@ -2173,7 +2265,14 @@ impl Worker {
                 return;
             }
         }
-        self.input.pop();
+        if !self.input.is_empty() {
+            self.input.pop();
+            return;
+        }
+        // 输入框已经空了再退格 → 拆最后一枚芯片（值还回输入框，可继续改）
+        if self.input_purpose == InputPurpose::Search && !self.search_chips.is_empty() {
+            self.dissolve_chip(self.search_chips.len() - 1);
+        }
     }
 
     /// 把当前的缓存上限推给服务端（`POST /api/cache`），顺便刷新用量。
@@ -2875,6 +2974,11 @@ impl Worker {
                     self.do_search(1);
                 }
             }
+            Cmd::SearchChipRemove(i) => {
+                // × 是「撤销芯片化」：拆掉芯片、把值还回输入框，不丢用户打的字
+                self.dissolve_chip(i);
+                self.emit();
+            }
             Cmd::OpenDetailTags => {
                 if self.tag_texts.is_empty() {
                     self.say("这一本没有角色和标签");
@@ -3389,7 +3493,11 @@ impl Worker {
     /// 搜索页本身不清列表 —— 调用方（标签搜索）紧接着就会用结果覆盖它。
     fn start_search_input(&mut self, prefill: &str) {
         self.input_purpose = InputPurpose::Search;
-        self.input = prefill.to_string();
+        // 预填的可能是上次的完整查询（含 `+a -b`）：还原成芯片 + 剩余文字，
+        // 这样重新打开搜索页时芯片还在，而不是把语法当普通文字显示。
+        let (chips, text) = parse_search_query(prefill);
+        self.search_chips = chips;
+        self.input = text;
         self.committed.clear();
         self.compose.clear();
         self.kb_symbols = false;
@@ -3415,18 +3523,29 @@ impl Worker {
             return;
         }
 
+        // 搜索：查询串 = 芯片 `+a -b` + 剩余文字。芯片也算内容 ——
+        // 所以这里要**先于**下面的空检查处理，否则「只放了芯片、没打字」会被误报空。
+        if self.input_purpose == InputPurpose::Search {
+            let q = self.search_query_text();
+            if q.is_empty() {
+                self.say("还没输入内容");
+                self.emit();
+                return;
+            }
+            self.keyword = q;
+            // 按「搜索」= 收起键盘，结果区从 490px 撑到 1128px（规格 4.2）
+            self.kb_shown = false;
+            self.do_search(1);
+            return;
+        }
+
         if text.is_empty() {
             self.say("还没输入内容");
             self.emit();
             return;
         }
         match self.input_purpose {
-            InputPurpose::Search => {
-                self.keyword = text;
-                // 按「搜索」= 收起键盘，结果区从 490px 撑到 1128px（规格 4.2）
-                self.kb_shown = false;
-                self.do_search(1);
-            }
+            InputPurpose::Search => unreachable!("搜索在上面单独处理（要带上芯片）"),
             InputPurpose::Refresh => match text.parse::<u32>() {
                 Ok(v) => self.apply_full_refresh(v.min(FULL_REFRESH_MAX)),
                 Err(_) => {
@@ -5455,6 +5574,7 @@ fn apply_view(app: &AppWindow, v: &View) {
 
     // ---- 搜索 / 输入 ----
     app.set_input_text(v.input_text.clone().into());
+    app.set_search_chips(to_search_chip_model(&v.search_chips));
     app.set_recent_searches(to_string_model(&v.recent));
     app.set_show_recent(v.show_recent);
     app.set_kb_shown(v.kb_shown);
@@ -5723,6 +5843,52 @@ mod tag_layout {
     pub fn row_width() -> i32 {
         X1 - X0 - LABEL_W
     }
+}
+
+/// 估算搜索输入框里一枚芯片的像素宽：值文字 + 左右内边距 + × 热区 + 尾巴间距。
+fn chip_pill_w(value: &str) -> i32 {
+    let mut tw = 0;
+    for c in value.chars() {
+        tw += if (c as u32) > 0x2E80 { 32 } else { 20 };
+    }
+    // 左内边距 18 + 文字 + 右内边距 18 + × 区 44 + 芯片尾巴 8（当间距用）
+    (tw + 18 + 18 + 44 + 8).clamp(104, 520)
+}
+
+/// 把芯片 + 剩余文字拼成上游搜索语法：`+全彩 +人妻 -NTR 关键词`。
+///
+/// 芯片为空时就是普通关键词搜索（和旧行为完全一致）。
+fn build_search_query(chips: &[ChipTerm], text: &str) -> String {
+    let mut parts: Vec<String> = chips
+        .iter()
+        .map(|c| format!("{}{}", if c.exclude { '-' } else { '+' }, c.value))
+        .collect();
+    let tail = text.trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    parts.join(" ")
+}
+
+/// `+全彩 -人妻 词` → (芯片, 剩余文字)。重新打开搜索页时还原上次的搜索条件。
+fn parse_search_query(s: &str) -> (Vec<ChipTerm>, String) {
+    let mut chips = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
+    for tok in s.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('+') {
+            if !rest.is_empty() {
+                chips.push(ChipTerm { value: rest.to_string(), exclude: false });
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix('-') {
+            if !rest.is_empty() {
+                chips.push(ChipTerm { value: rest.to_string(), exclude: true });
+                continue;
+            }
+        }
+        words.push(tok);
+    }
+    (chips, words.join(" "))
 }
 
 /// 估算一个标签占多少像素宽（上限由调用方给）。
@@ -7641,6 +7807,189 @@ mod keypad_tests {
     }
 }
 
+/// 「搜索输入框双态标签芯片」的规则测试。
+///
+/// 一句话：`值+` 生成包含芯片、`值-` 生成排除芯片，同值最多一枚（原地切换），
+/// 提交时拼成上游语法 `+值 -值`。这几条是用户亲手定的交互，钉死防回退。
+#[cfg(test)]
+mod search_chip_tests {
+    use super::*;
+
+    fn 新() -> Worker {
+        Worker::new(
+            Default::default(),
+            None,
+            RefreshHandle::default(),
+            1,
+            "测试".into(),
+            test_tx(),
+        )
+    }
+
+    fn 敲(w: &mut Worker, keys: &[&str]) {
+        for k in keys {
+            w.type_key(k);
+        }
+    }
+
+    #[test]
+    fn 加号生成包含芯片() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "+"]);
+        assert_eq!(
+            w.search_chips,
+            vec![ChipTerm { value: "a".into(), exclude: false }]
+        );
+        assert_eq!(w.input, "", "生成芯片后输入框应清空");
+        assert_eq!(w.input_text(), "", "芯片不进输入框文字");
+    }
+
+    #[test]
+    fn 减号生成排除芯片() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "-"]);
+        assert_eq!(
+            w.search_chips,
+            vec![ChipTerm { value: "a".into(), exclude: true }]
+        );
+    }
+
+    #[test]
+    fn 同值互斥原地切换() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "+"]);
+        assert!(!w.search_chips[0].exclude);
+        敲(&mut w, &["a", "-"]);
+        assert_eq!(w.search_chips.len(), 1, "同值不应新增第二枚");
+        assert!(w.search_chips[0].exclude, "应原地切换为排除");
+    }
+
+    #[test]
+    fn 空值不生成芯片() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.type_key("+");
+        assert!(w.search_chips.is_empty());
+        assert_eq!(w.input, "+", "空值时的 + 按字面保留");
+    }
+
+    #[test]
+    fn 中文值生成芯片() {
+        // 模拟已经从候选上屏的汉字，再打 +
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "全彩".into();
+        w.type_key("+");
+        assert_eq!(
+            w.search_chips,
+            vec![ChipTerm { value: "全彩".into(), exclude: false }]
+        );
+    }
+
+    #[test]
+    fn 退格把芯片拆回输入框() {
+        // 退格在输入框空时 = 撤销最后一枚芯片，把值还回输入框（不是直接删掉）
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "+"]);
+        assert_eq!(w.search_chips.len(), 1);
+        w.backspace();
+        assert!(w.search_chips.is_empty(), "输入框空时退格应撤销芯片");
+        assert_eq!(w.input, "a", "值要还回输入框，不能丢字");
+    }
+
+    #[test]
+    fn 叉把芯片拆回输入框() {
+        // × 的语义是「撤销芯片化」，不是「删条件」：值回到输入框供用户修改
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "+"]);
+        assert_eq!(w.search_chips.len(), 1);
+        w.dissolve_chip(0);
+        assert!(w.search_chips.is_empty());
+        assert_eq!(w.input, "a", "× 后打出来的字要还在");
+    }
+
+    #[test]
+    fn 拆芯片后放回开头() {
+        // 芯片排在文字前面，拆掉后值回到输入框开头，还原输入顺序
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "全彩".into();
+        w.type_key("+");
+        w.input = "abc".into(); // 做成芯片后又打了点字
+        w.dissolve_chip(0);
+        assert_eq!(w.input, "全彩abc");
+    }
+
+    #[test]
+    fn 拆芯片后可改成排除() {
+        // 用户点了 + 才发现是想排除：× 拆回文字，再按 - 就变排除芯片
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        w.input = "人妻".into();
+        w.type_key("+");
+        assert!(!w.search_chips[0].exclude);
+        w.dissolve_chip(0);
+        assert_eq!(w.input, "人妻");
+        w.type_key("-");
+        assert_eq!(w.search_chips.len(), 1);
+        assert!(w.search_chips[0].exclude, "拆回后重按 - 应变成排除");
+    }
+
+    #[test]
+    fn 拼查询串() {
+        let chips = vec![
+            ChipTerm { value: "全彩".into(), exclude: false },
+            ChipTerm { value: "人妻".into(), exclude: true },
+        ];
+        assert_eq!(build_search_query(&chips, ""), "+全彩 -人妻");
+        assert_eq!(build_search_query(&chips, " 尾词 "), "+全彩 -人妻 尾词");
+        assert_eq!(build_search_query(&[], "naruto"), "naruto");
+    }
+
+    #[test]
+    fn 解析查询串往返() {
+        let (chips, text) = parse_search_query("+全彩 -人妻 abc");
+        assert_eq!(
+            chips,
+            vec![
+                ChipTerm { value: "全彩".into(), exclude: false },
+                ChipTerm { value: "人妻".into(), exclude: true },
+            ]
+        );
+        assert_eq!(text, "abc");
+        let (c2, t2) = parse_search_query("naruto");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "naruto");
+    }
+
+    #[test]
+    fn 确认用完整查询() {
+        let mut w = 新();
+        w.input_purpose = InputPurpose::Search;
+        敲(&mut w, &["a", "+"]);
+        w.key_confirm();
+        assert_eq!(w.keyword, "+a");
+    }
+}
+
+/// 搜索输入框芯片 → Slint 模型（带排好的宽度）。
+fn to_search_chip_model(items: &[ChipView]) -> slint::ModelRc<SearchChip> {
+    let v: Vec<SearchChip> = items
+        .iter()
+        .map(|c| SearchChip {
+            label: c.label.clone().into(),
+            exclude: c.exclude,
+            w: c.w,
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(v))
+}
+
 fn to_tag_model(tags: &[TagData]) -> slint::ModelRc<TagChip> {
     let v: Vec<TagChip> = tags
         .iter()
@@ -8118,6 +8467,12 @@ fn main() {
         let tx = tx.clone();
         app.on_tag_activated(move |idx| {
             let _ = tx.send(Cmd::TagActivated(idx as usize));
+        });
+    }
+    {
+        let tx = tx.clone();
+        app.on_search_chip_remove(move |i| {
+            let _ = tx.send(Cmd::SearchChipRemove(i.max(0) as usize));
         });
     }
     wire!(on_open_detail_tags, Cmd::OpenDetailTags);

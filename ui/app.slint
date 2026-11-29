@@ -83,8 +83,21 @@ export struct TagHeader {
     y: int,
 }
 
+/// 搜索输入框里的一枚「双态标签芯片」。
+///
+/// 输入 `值+` 生成**包含**芯片（白底黑字），`值-` 生成**排除**芯片（黑底白字）。
+/// 两种状态几何完全一致，只交换前景/背景色；芯片里只显示值本身。
+/// 右侧 `×` 撤销「芯片化」——把值还回输入框供修改，而不是删掉用户打的字。
+/// 排版宽度 `w` 由 Rust 估好传过来（Slint 量不了文字宽度）。
+export struct SearchChip {
+    label: string,
+    exclude: bool,
+    w: int,
+}
+
 /// 一个键帽。规格 4.2：字母键 100×100 / 3px 边框 / 40px 字；
-/// 功能键字号 30px，宽度由调用方给（删除 168 / 空格 320 / 搜索 256 / 收起 168）。
+/// 功能键字号 30px，宽度由调用方给（符号 148 / + 100 / - 100 / 空格 220 /
+/// 搜索 236 / 收起 148 / 删除 168）。
 component Key inherits Rectangle {
     in property <string> label: "";
     in property <length> kw: 100px;
@@ -594,6 +607,9 @@ export component AppWindow inherits Window {
     // ---- 搜索页（v5：输入框内容 = 最终搜索词）----
     /// 输入框里的内容。**未选候选时就是拼音原文**，所以打英文时它显示英文
     in property <string> input-text: "";
+    /// 搜索输入框里的标签芯片（`值+` / `值-` 生成的包含/排除条件）。
+    /// 排版在文字**前面**，光标始终跟在一整串芯片与文字之后。
+    in property <[SearchChip]> search-chips: [];
     /// 最近搜索的关键词（最新在前）。
     in property <[string]> recent-searches: [];
     /// 现在该不该把最近搜索铺在结果区上。条件由 Rust 算好（见 View::show_recent）。
@@ -837,6 +853,8 @@ export component AppWindow inherits Window {
     callback export-close();
 
     callback tag-activated(int);
+    /// 点搜索输入框里第 i 枚芯片右侧的 × → 删除该条件
+    callback search-chip-remove(int);
     /// 点详情页末尾的「详情」
     callback open-detail-tags();
     /// 关掉「全部标签」弹窗
@@ -982,6 +1000,18 @@ export component AppWindow inherits Window {
             background: Tok.paper;
             border-width: Tok.border;
             border-color: Tok.ink;
+            // 芯片多 / 文字长时不允许溢出黑框（Slint 默认不裁剪）
+            clip: true;
+
+            // 点空白或文字区域 → 把键盘叫回来。
+            //
+            // ⚠️ **必须声明在 HorizontalLayout 之前（底层）。** Slint 的 z 序 =
+            //    声明顺序：后声明的叠在上层、先收到事件。芯片右侧的 × 是交互元素，
+            //    要叠在这层之上才点得到；反过来放最后会把 × 的点击吞掉
+            //    （只剩「点一下弹出键盘」）。
+            TouchArea {
+                clicked => { root.kb-wanted(); }
+            }
 
             // 文字 + 光标**排在同一行里**，光标紧贴在最后一个字后面。
             //
@@ -1018,6 +1048,61 @@ export component AppWindow inherits Window {
                 //    实测光标 y 15..42 而文字 35..56，正好高 17 物理px，
                 //    就是用户报的「光标跑到字的右上方」。
                 cross-axis-alignment: center;
+
+                // ---- 标签芯片（`值+` / `值-` 生成）----
+                // 胶囊：包含=白底黑字，排除=黑底白字，右侧 × 只删除。宽度由 Rust 估好。
+                // 每枚外面留 8px 尾巴当间距（外层布局 spacing 是 0，是为了让光标紧贴文字）。
+                for c[i] in root.search-chips : Rectangle {
+                    width: c.w * 1px;
+                    height: 72px;
+                    background: transparent;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width - 8px;
+                        height: parent.height;
+                        border-radius: 36px;
+                        background: c.exclude ? Tok.ink : Tok.paper;
+                        border-width: Tok.border;
+                        border-color: Tok.ink;
+
+                        Text {
+                            x: 18px;
+                            y: 0;
+                            width: parent.width - 18px - 18px - 44px;
+                            height: parent.height;
+                            text: c.label;
+                            color: c.exclude ? Tok.paper : Tok.ink;
+                            font-size: 32px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        // 右侧 × —— 撤销「芯片化」：把值还回输入框供修改，不是删掉。
+                        // （墨水屏上打字辛苦，点 × 不该把辛苦打的字全删了。）热区 44px 好点。
+                        Rectangle {
+                            x: parent.width - 18px - 44px;
+                            y: 0;
+                            width: 44px;
+                            height: parent.height;
+                            background: transparent;
+
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "×";
+                                color: c.exclude ? Tok.paper : Tok.ink;
+                                font-size: 38px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                clicked => { root.search-chip-remove(i); }
+                            }
+                        }
+                    }
+                }
 
                 Text {
                     text: root.input-text;
@@ -1063,10 +1148,6 @@ export component AppWindow inherits Window {
                     height: 54px;
                     background: Tok.ink;
                 }
-            }
-
-            TouchArea {
-                clicked => { root.kb-wanted(); }
             }
         }
 
@@ -1442,36 +1523,55 @@ export component AppWindow inherits Window {
                 hit => { root.key-backspace(); }
             }
 
-            // 行 4 行宽 168+12+320+12+256+12+168 = 948 → 起点 144
+            // 行 4：符号 / + / - / 空格 / 搜索 / 收起。
+            // 行宽 148+12+100+12+100+12+220+12+236+12+148 = 1012 → 起点 112
+            //
+            // ⚠️ `+` `-` 是「把当前输入变成标签芯片」的触发键（含/排除），
+            //    放在主键盘上**是为了不用每次翻到符号页** —— 墨水屏上多切一页很烦。
+            //    按下的字符照常走 key-char → type_key，由用途决定是生成芯片还是原样插入。
             Key {
-                x: 144px;
+                x: 112px;
                 y: 12px + 342px;
-                kw: 168px;
+                kw: 148px;
                 label: "符号";
                 fn-key: true;
                 hit => { root.key-symbols(); }
             }
             Key {
-                x: 144px + 168px + 12px;
+                x: 112px + 148px + 12px;
                 y: 12px + 342px;
-                kw: 320px;
+                kw: 100px;
+                label: "+";
+                hit => { root.key-char("+"); }
+            }
+            Key {
+                x: 112px + 148px + 12px + 100px + 12px;
+                y: 12px + 342px;
+                kw: 100px;
+                label: "-";
+                hit => { root.key-char("-"); }
+            }
+            Key {
+                x: 112px + 148px + 12px + 100px + 12px + 100px + 12px;
+                y: 12px + 342px;
+                kw: 220px;
                 label: "空格";
                 fn-key: true;
                 hit => { root.key-space(); }
             }
             Key {
-                x: 144px + 168px + 12px + 320px + 12px;
+                x: 112px + 148px + 12px + 100px + 12px + 100px + 12px + 220px + 12px;
                 y: 12px + 342px;
-                kw: 256px;
+                kw: 236px;
                 label: "搜索";
                 fn-key: true;
                 solid: true;
                 hit => { root.key-confirm(); }
             }
             Key {
-                x: 144px + 168px + 12px + 320px + 12px + 256px + 12px;
+                x: 112px + 148px + 12px + 100px + 12px + 100px + 12px + 220px + 12px + 236px + 12px;
                 y: 12px + 342px;
-                kw: 168px;
+                kw: 148px;
                 label: "收起";
                 fn-key: true;
                 hit => { root.kb-hide(); }
